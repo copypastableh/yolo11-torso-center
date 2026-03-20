@@ -24,3 +24,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["scripts"]
+
+[tool.uv]
+exclude-newer = "2026-03-20"
+override-dependencies = [
+    "tensorflow-io-gcs-filesystem>=0.31.0; sys_platform != 'win32'",
+]

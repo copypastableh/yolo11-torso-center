@@ -60,9 +60,13 @@ def download_file(url: str, dest: Path) -> None:
 
 
 def extract_zip(zip_path: Path, dest_dir: Path) -> None:
-    """Extract a zip, skip if already extracted."""
-    if dest_dir.exists() and any(dest_dir.iterdir()):
-        print(f"  Already extracted: {dest_dir}")
+    """Extract a zip, skip if key content already exists."""
+    # Check if expected top-level folder from the zip already exists
+    with zipfile.ZipFile(zip_path, "r") as z:
+        top_entries = {name.split("/")[0] for name in z.namelist() if name.split("/")[0]}
+        already_extracted = all((dest_dir / entry).exists() for entry in top_entries)
+    if already_extracted:
+        print(f"  Already extracted: {zip_path.name}")
         return
     print(f"  Extracting {zip_path} ...")
     with zipfile.ZipFile(zip_path, "r") as z:
@@ -212,24 +216,72 @@ names:
         f.write(yaml_content)
 
 
+def split_val_into_train_val(out_dir: Path, train_ratio: float = 0.8) -> None:
+    """
+    When using --val-only mode, we only process COCO val split.
+    This function re-splits the resulting 'val' folder into train/val subsets
+    so we have data for both training and validation.
+    """
+    import random
+
+    src_img_dir = out_dir / "images" / "val"
+    src_lbl_dir = out_dir / "labels" / "val"
+
+    images = sorted(src_img_dir.glob("*.jpg"))
+    if not images:
+        print("  No images to split.")
+        return
+
+    random.seed(42)
+    random.shuffle(images)
+    split_idx = int(len(images) * train_ratio)
+    train_imgs = images[:split_idx]
+    val_imgs = images[split_idx:]
+
+    # Create train directories
+    train_img_dir = out_dir / "images" / "train"
+    train_lbl_dir = out_dir / "labels" / "train"
+    train_img_dir.mkdir(parents=True, exist_ok=True)
+    train_lbl_dir.mkdir(parents=True, exist_ok=True)
+
+    # Move train images/labels
+    for img_path in train_imgs:
+        lbl_path = src_lbl_dir / (img_path.stem + ".txt")
+        shutil.move(str(img_path), str(train_img_dir / img_path.name))
+        if lbl_path.exists():
+            shutil.move(str(lbl_path), str(train_lbl_dir / lbl_path.name))
+
+    print(f"  Split: {len(train_imgs)} train, {len(val_imgs)} val")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Prepare COCO torso-center dataset")
     parser.add_argument("--coco-dir", type=str, default="./coco",
                         help="Directory to download/store COCO data")
     parser.add_argument("--out-dir", type=str, default="./dataset",
                         help="Output dataset directory")
+    parser.add_argument("--val-only", action="store_true",
+                        help="Use only COCO val set (faster, ~1.3GB download). "
+                             "Val set is split 80/20 into train/val.")
     args = parser.parse_args()
 
     coco_dir = Path(args.coco_dir).resolve()
     out_dir = Path(args.out_dir).resolve()
 
     print("=== Step 1: Download COCO 2017 ===")
-    download_coco(coco_dir)
+    download_coco(coco_dir, val_only=args.val_only)
 
     print("\n=== Step 2: Process annotations ===")
-    for split in ("train", "val"):
-        n = process_split(coco_dir, out_dir, split)
-        print(f"  {split}: {n} samples written")
+    if args.val_only:
+        # Only val images are downloaded; process val split then re-split
+        n = process_split(coco_dir, out_dir, "val")
+        print(f"  val (total): {n} samples written")
+        print("\n  Re-splitting val into train/val...")
+        split_val_into_train_val(out_dir)
+    else:
+        for split in ("train", "val"):
+            n = process_split(coco_dir, out_dir, split)
+            print(f"  {split}: {n} samples written")
 
     print("\n=== Step 3: Write data.yaml ===")
     write_data_yaml(out_dir)
