@@ -1,0 +1,26 @@
+[project]
+name = "yolo11-torso-center"
+version = "0.1.0"
+description = "Retrain YOLO11n to predict torso center at 96x96, export INT8 TFLite"
+requires-python = ">=3.10,<3.13"
+
+dependencies = [
+    "ultralytics>=8.3.0",
+    "pycocotools>=2.0.8",
+    "opencv-python-headless>=4.9.0",
+    "numpy>=1.26.0",
+    "Pillow>=10.0.0",
+    "onnx>=1.16.0",
+    "onnxruntime>=1.18.0",
+    "tensorflow>=2.16.0,<2.19.0",
+    "tqdm>=4.66.0",
+    "matplotlib>=3.8.0",
+    "requests>=2.31.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["scripts"]

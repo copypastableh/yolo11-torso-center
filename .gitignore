@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+
+# uv
+.uv/
+uv.lock
+
+# COCO data (large, ~20 GB)
+coco/
+
+# Generated dataset (large, derived from COCO)
+dataset/
+
+# Training runs / checkpoints
+runs/
+
+# TFLite exports
+export/
+
+# Misc
+.DS_Store
+*.log
