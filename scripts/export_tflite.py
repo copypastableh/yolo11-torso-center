@@ -131,45 +131,68 @@ def quantize_from_tflite(
     n_calibration: int = 200,
 ) -> Path:
     """
-    Full pipeline: PT → TFLite float (via ultralytics) → INT8.
-    Uses ultralytics export for the float model, then applies INT8 quantization
-    via TensorFlow Lite converter with representative dataset calibration.
+    Full pipeline: PT → SavedModel (via ultralytics) → quantized TFLite.
+
+    Produces two models:
+      1. model_int8.tflite — dynamic-range quantisation (weights INT8,
+         activations float).  Small model, full accuracy.
+      2. model_full_int8.tflite — full INT8 quantisation with
+         representative-dataset calibration.  Slightly smaller but may
+         lose accuracy on confidence/keypoint channels.
     """
     import tensorflow as tf
 
-    # Step 1: Export to TFLite (float) via ultralytics
-    print("Step 1: Exporting to TFLite via ultralytics...")
+    # Step 1: Export to SavedModel via ultralytics
+    print("Step 1: Exporting to SavedModel via ultralytics...")
     from ultralytics import YOLO
 
     model = YOLO(str(weights_path))
-
-    # Export to saved_model first (needed for INT8 quantization)
     saved_model_path = model.export(format="saved_model", imgsz=IMG_SIZE)
     saved_model_dir = Path(saved_model_path)
     print(f"  SavedModel: {saved_model_dir}")
 
-    # Step 2: INT8 quantization from SavedModel
-    print("Step 2: Quantizing to INT8...")
+    # Step 2a: Dynamic-range quantisation (recommended)
+    print("Step 2a: Dynamic-range quantisation (weights INT8)...")
     converter = tf.lite.TFLiteConverter.from_saved_model(str(saved_model_dir))
     converter.optimizations = [tf.lite.Optimize.DEFAULT]
-    converter.representative_dataset = build_representative_dataset(
+    dr_model = converter.convert()
+    int8_path = out_dir / "model_int8.tflite"
+    int8_path.write_bytes(dr_model)
+    print(f"  Dynamic-range TFLite: {int8_path} ({int8_path.stat().st_size / 1024:.0f} KB)")
+
+    # Step 2b: Full INT8 quantisation (optional, for fully-integer HW)
+    print("Step 2b: Full INT8 quantisation (representative dataset)...")
+    converter2 = tf.lite.TFLiteConverter.from_saved_model(str(saved_model_dir))
+    converter2.optimizations = [tf.lite.Optimize.DEFAULT]
+    converter2.representative_dataset = build_representative_dataset(
         calibration_image_dir, n_calibration
     )
-    converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
-    converter.inference_input_type = tf.int8
-    converter.inference_output_type = tf.int8
+    converter2.target_spec.supported_ops = [
+        tf.lite.OpsSet.TFLITE_BUILTINS_INT8,
+        tf.lite.OpsSet.TFLITE_BUILTINS,  # allow float fallback
+    ]
+    converter2.inference_input_type = tf.int8
+    converter2.inference_output_type = tf.float32  # keep output float
+    full_int8_model = converter2.convert()
+    full_int8_path = out_dir / "model_full_int8.tflite"
+    full_int8_path.write_bytes(full_int8_model)
+    print(f"  Full INT8 TFLite: {full_int8_path} ({full_int8_path.stat().st_size / 1024:.0f} KB)")
 
-    int8_model = converter.convert()
-    int8_path = out_dir / "model_int8.tflite"
-    int8_path.write_bytes(int8_model)
-    print(f"  INT8 TFLite: {int8_path} ({int8_path.stat().st_size / 1024:.0f} KB)")
+    # Step 3: Float32 reference model
+    print("Step 3: Float32 reference model...")
+    converter3 = tf.lite.TFLiteConverter.from_saved_model(str(saved_model_dir))
+    float_model = converter3.convert()
+    float_path = out_dir / "model_float32.tflite"
+    float_path.write_bytes(float_model)
+    print(f"  Float32 TFLite: {float_path} ({float_path.stat().st_size / 1024:.0f} KB)")
+
     return int8_path
 
 
 def main():
     parser = argparse.ArgumentParser(description="Export YOLO11n-torso to INT8 TFLite")
     parser.add_argument("--weights", type=str,
-                        default="./runs/torso-center/weights/best.pt",
+                        default="./runs/pose/runs/torso-center/weights/best.pt",
                         help="Trained model weights (.pt)")
     parser.add_argument("--calibration-dir", type=str,
                         default="./dataset/images/train",

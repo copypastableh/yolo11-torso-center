@@ -40,7 +40,19 @@ COCO_URLS_VAL_ONLY = {
 }
 
 IMG_SIZE = 96
-PAD_RATIO = 0.15  # expand bbox by 15% on each side
+
+# --- Crop geometry ----------------------------------------------------------
+# Instead of tightly cropping around the person bbox, we take a much larger
+# crop so that (a) there is plenty of background context, (b) the person
+# can appear at many different positions/sizes within the crop, and (c)
+# the torso-center keypoint is NOT biased towards the image centre.
+#
+# The crop is a random square whose side is between ZOOM_MIN and ZOOM_MAX
+# times the longer side of the person bbox.  The square is then randomly
+# offset so the person is not always centred.
+ZOOM_MIN = 1.5   # minimum zoom-out factor (person fills at most ~67%)
+ZOOM_MAX = 3.0   # maximum zoom-out factor (person fills as little as ~33%)
+MAX_OFFSET = 0.3  # max fractional shift of crop centre vs person centre
 
 
 def download_file(url: str, dest: Path) -> None:
@@ -111,11 +123,14 @@ def process_split(
 ) -> int:
     """
     Process one split (train/val). For each person annotation with a valid
-    torso center, crop the person region, resize to IMG_SIZE, and write
-    the YOLO-format label (single keypoint).
+    torso center, create a *zoomed-out* crop with random offset so the
+    person appears at varied positions and scales.  This prevents the model
+    from learning a "predict the centre" bias.
 
     Returns the number of samples written.
     """
+    rng = np.random.RandomState(42)
+
     ann_file = coco_dir / "annotations" / f"person_keypoints_{split}2017.json"
     img_dir = coco_dir / f"{split}2017"
     out_img_dir = out_dir / "images" / split
@@ -130,6 +145,19 @@ def process_split(
     # Build image id → filename mapping
     id_to_file = {img["id"]: img["file_name"] for img in coco["images"]}
     id_to_size = {img["id"]: (img["width"], img["height"]) for img in coco["images"]}
+
+    # Pre-load images lazily (cache last used)
+    _img_cache: dict[int, np.ndarray | None] = {}
+
+    def load_image(image_id: int) -> np.ndarray | None:
+        if image_id not in _img_cache:
+            p = img_dir / id_to_file[image_id]
+            _img_cache[image_id] = cv2.imread(str(p)) if p.exists() else None
+            # Keep cache bounded
+            if len(_img_cache) > 200:
+                oldest = next(iter(_img_cache))
+                del _img_cache[oldest]
+        return _img_cache[image_id]
 
     count = 0
     for ann in tqdm(coco["annotations"], desc=f"Processing {split}"):
@@ -152,44 +180,88 @@ def process_split(
         img_w, img_h = id_to_size[img_id]
         fname = id_to_file[img_id]
 
-        # Expand bbox with padding
-        pad_x = bw * PAD_RATIO
-        pad_y = bh * PAD_RATIO
-        x1 = max(0, int(bx - pad_x))
-        y1 = max(0, int(by - pad_y))
-        x2 = min(img_w, int(bx + bw + pad_x))
-        y2 = min(img_h, int(by + bh + pad_y))
-
-        crop_w = x2 - x1
-        crop_h = y2 - y1
-        if crop_w < 5 or crop_h < 5:
+        # ------ Random zoom-out crop ------------------------------------------
+        # 1. Choose a random crop side length = zoom * max(bw, bh)
+        zoom = rng.uniform(ZOOM_MIN, ZOOM_MAX)
+        crop_side = int(zoom * max(bw, bh))
+        if crop_side < 20:
             continue
 
-        # Torso center relative to crop, then normalised to [0,1]
+        # 2. Person bbox centre
+        pcx = bx + bw / 2.0
+        pcy = by + bh / 2.0
+
+        # 3. Add random offset so person is NOT always centred
+        offset_x = rng.uniform(-MAX_OFFSET, MAX_OFFSET) * crop_side
+        offset_y = rng.uniform(-MAX_OFFSET, MAX_OFFSET) * crop_side
+        crop_cx = pcx + offset_x
+        crop_cy = pcy + offset_y
+
+        # 4. Crop bounds (may extend outside original image → we pad)
+        cx1 = int(crop_cx - crop_side / 2)
+        cy1 = int(crop_cy - crop_side / 2)
+        cx2 = cx1 + crop_side
+        cy2 = cy1 + crop_side
+
+        # 5. Compute person bbox position inside the crop (normalised)
+        det_cx = (pcx - cx1) / crop_side
+        det_cy = (pcy - cy1) / crop_side
+        det_w = bw / crop_side
+        det_h = bh / crop_side
+
+        # 6. Torso centre inside the crop (normalised)
         tcx, tcy = torso
-        rel_x = (tcx - x1) / crop_w
-        rel_y = (tcy - y1) / crop_h
-        if not (0.0 <= rel_x <= 1.0 and 0.0 <= rel_y <= 1.0):
+        kp_x = (tcx - cx1) / crop_side
+        kp_y = (tcy - cy1) / crop_side
+
+        # Skip if keypoint falls outside the crop entirely
+        if not (0.0 <= kp_x <= 1.0 and 0.0 <= kp_y <= 1.0):
             continue
 
-        # Read image and crop
-        img_path = img_dir / fname
-        if not img_path.exists():
+        # Skip if person bbox centre is fully off-frame (need some visibility)
+        if not (0.0 <= det_cx <= 1.0 and 0.0 <= det_cy <= 1.0):
             continue
-        img = cv2.imread(str(img_path))
+
+        # Clamp bbox to [0,1] so label stays valid
+        det_w = min(det_w, 2 * det_cx, 2 * (1 - det_cx))
+        det_h = min(det_h, 2 * det_cy, 2 * (1 - det_cy))
+        if det_w < 0.02 or det_h < 0.02:
+            continue
+
+        # ------ Extract crop with padding for out-of-bounds regions -----------
+        img = load_image(img_id)
         if img is None:
             continue
-        crop = img[y1:y2, x1:x2]
-        crop = cv2.resize(crop, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_AREA)
 
-        # Write image
+        # Source region clamped to image bounds
+        sx1 = max(cx1, 0)
+        sy1 = max(cy1, 0)
+        sx2 = min(cx2, img_w)
+        sy2 = min(cy2, img_h)
+        if sx2 <= sx1 or sy2 <= sy1:
+            continue
+
+        roi = img[sy1:sy2, sx1:sx2]
+
+        # Place ROI into a gray canvas of crop_side × crop_side
+        canvas = np.full((crop_side, crop_side, 3), 114, dtype=np.uint8)
+        dx1 = sx1 - cx1
+        dy1 = sy1 - cy1
+        canvas[dy1:dy1 + roi.shape[0], dx1:dx1 + roi.shape[1]] = roi
+
+        # Resize to target
+        crop = cv2.resize(canvas, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_AREA)
+
+        # ------ Write sample --------------------------------------------------
         sample_name = f"{img_id}_{ann['id']}"
         cv2.imwrite(str(out_img_dir / f"{sample_name}.jpg"), crop)
 
-        # Write YOLO-pose label:
+        # YOLO-pose label:
         # class  x_center y_center  width height  kp_x kp_y kp_visible
-        # The full bbox in the cropped image is the whole image → 0.5 0.5 1.0 1.0
-        label_line = f"0 0.5 0.5 1.0 1.0 {rel_x:.6f} {rel_y:.6f} 2\n"
+        label_line = (
+            f"0 {det_cx:.6f} {det_cy:.6f} {det_w:.6f} {det_h:.6f} "
+            f"{kp_x:.6f} {kp_y:.6f} 2\n"
+        )
         with open(out_lbl_dir / f"{sample_name}.txt", "w") as f:
             f.write(label_line)
 

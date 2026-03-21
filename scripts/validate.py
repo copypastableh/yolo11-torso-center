@@ -28,7 +28,7 @@ def load_tflite_model(model_path: str):
 
 
 def predict_tflite(interpreter, image: np.ndarray) -> np.ndarray:
-    """Run inference on a single 96×96 image. Returns raw output tensor."""
+    """Run inference on a single 96×96 image. Returns dequantized float output tensor."""
     input_details = interpreter.get_input_details()
     output_details = interpreter.get_output_details()
 
@@ -50,6 +50,14 @@ def predict_tflite(interpreter, image: np.ndarray) -> np.ndarray:
     interpreter.invoke()
 
     output = interpreter.get_tensor(output_details[0]["index"])
+
+    # Dequantize INT8 output to float
+    out_dtype = output_details[0]["dtype"]
+    if out_dtype == np.int8:
+        out_scale = output_details[0]["quantization_parameters"]["scales"][0]
+        out_zp = output_details[0]["quantization_parameters"]["zero_points"][0]
+        output = (output.astype(np.float32) - out_zp) * out_scale
+
     return output
 
 
@@ -92,15 +100,16 @@ def main():
             continue
         output = predict_tflite(interpreter, img)
 
-        # Parse output — expected shape varies by export; extract keypoint coords
-        # Ultralytics TFLite output typically: (1, num_detections, 6+3*nkpt)
-        # For our 1-keypoint model: last 3 values are kp_x, kp_y, kp_conf
-        out = output.flatten()
-        if len(out) >= 3:
-            # Take the detection with highest confidence
-            # Rough heuristic: reshape and find best detection
-            pred_x = out[-3] * IMG_SIZE
-            pred_y = out[-2] * IMG_SIZE
+        # Parse output — YOLO pose output shape: (1, 8, N_anchors)
+        # 8 = [x_center, y_center, w, h, cls_conf, kp_x, kp_y, kp_conf]
+        # All values are in pixel coordinates (0–96 range), NOT normalised.
+        out = output.squeeze(0)  # shape (8, N)
+        if out.ndim == 2 and out.shape[0] == 8:
+            # Find detection with highest class confidence (index 4)
+            best_idx = np.argmax(out[4, :])
+            # Keypoint coords are at indices 5 and 6, already in pixels
+            pred_x = out[5, best_idx]
+            pred_y = out[6, best_idx]
         else:
             continue
 
